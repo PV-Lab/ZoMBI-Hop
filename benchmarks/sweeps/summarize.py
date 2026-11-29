@@ -38,11 +38,30 @@ the summary is organised around the METHOD:
     ├── needles_found_grid_b<b>.png  the same layout for the number of optima with a
     │                                sample within the found radius (see Metrics)
     ├── needles_found_grid_b<b>_trial1.png  the same, draw 1 only
+    ├── near_frac_grid_b<b>.png      the same layout for the % of measured points within
+    │                                the half-height radius of an optimum (see Metrics)
+    ├── near_frac_grid_b<b>_trial1.png  the same, draw 1 only
+    ├── found_vs_near_b<b>.png       Pareto-style: needles found (x) vs % of points near
+    │                                an optimum (y), one point per method per (dim, n)
+    ├── fair_share_grid_b<b>.png     the near_frac layout for fair_share, balance and
+    ├── balance_grid_b<b>.png        wasted_lines over the budget (each also as
+    ├── wasted_lines_grid_b<b>.png   ..._trial1.png, draw 1 only)
+    ├── waste_vs_balance_b<b>.png    the same layout: % of samples on the background (x)
+    │                                vs balance across optima (y)
+    ├── fair_share_vs_near_b<b>.png  the same layout: % of points within r½ (x) vs
+    ├── balance_vs_near_b<b>.png     fair_share / balance (y)
+    ├── allocation_b<b>.png          row per dim, column per n: one stacked bar per
+    │                                method, its budget split into background and
+    │                                each optimum's basin (optima ranked per draw)
+    ├── allocation_over_time_b<b>.png  row per (dim, n), column per method: the same
+    │                                split for each line (batch) over the budget
     ├── best_f_over_time_grid.png    the same layout for the running best noiseless f
     └── sampling_<cell>.png          2-D landscapes only: the landscape (draw 1), one
                                      panel per method with its samples on it; under
                                      it running best f and greedy_dist for two single
                                      draws and the mean over draws (bootstrap CI)
+    └── sampling_near_<cell>.png     the same, with the half-height radius drawn round
+                                     every optimum and a third trajectory row, % near
 
 Metrics
 -------
@@ -63,6 +82,27 @@ Metrics
                          runs from 0.009 (2-D, b = 15) to 0.13 (9-D, b = 2.2). A
                          count, unlike greedy_dist's mean, separates "localised k
                          needles" from "equally far from all of them".
+    near_frac            percent of the measured points within the HALF-HEIGHT radius
+                         ``near_radius(b, d) = sqrt(d) ln(4/3) / b`` of any true optimum:
+                         where a needle's envelope has fallen halfway from its peak to
+                         the plain (both landscape kinds; about 3x the found radius).
+                         How much of the budget went on needles rather than the plain —
+                         exploitation, where needles_found is coverage. Not in the
+                         headline tables; plotted in the near_frac / found_vs_near /
+                         sampling_near figures.
+    fair_share           share of the budget inside optimum basins, each optimum's
+                         credit capped at 1/n of the budget: sum_i min(c_i / N, 1/n),
+                         c_i = samples within the PLAIN radius ``basin_plain_radius``
+                         = sqrt(d) ln 2 / b of optimum i (nearest optimum wins). Waste
+                         on the background and piling onto one optimum both cost; 1
+                         only for an even split with nothing wasted (``allocation``).
+    balance              exp(entropy) / n of those in-basin counts: 1 = even across
+                         the optima, 1/n = all on one, 0 if no sample hit a basin.
+                         Read against background_frac (percent of samples in no
+                         basin): random search is balanced only because it scatters.
+    wasted_lines         percent of lines (batches) with no sample in any basin.
+                         At b = 2.2 and large n the basins fill most of the cube and
+                         all three saturate.
     frac_optima_visited  true optima with a sample within the match radius: the
                          same per-optimum minima, thresholded instead of averaged
                          (from ``metrics.json``). Higher is better.
@@ -95,7 +135,7 @@ ensure_paths()
 
 from .campaign import (CELL_FILE, cell_budget, load_manifest, read_tasks,  # noqa: E402
                        task_dir)
-from .needles import fn_from_config, landscape_module  # noqa: E402
+from .needles import basin_plain_radius, fn_from_config, landscape_module  # noqa: E402
 
 DEFAULT_CI = 0.95
 DEFAULT_N_BOOT = 2000
@@ -105,7 +145,14 @@ REFERENCE_METHOD = "zombi_hop"
 METRICS: dict[str, tuple[str, bool]] = {
     "greedy_dist": ("greedy_dist (optima → nearest sample)", True),
     "frac_optima_visited": ("fraction of optima visited", False),
+    "fair_share": ("fair_share (budget in basins, ≤ 1/n per optimum)", False),
+    "balance": ("balance (evenness across optima)", False),
+    "wasted_lines": ("% of lines entirely on the background", True),
 }
+#: Colour of the background (no basin) share in the allocation figures.
+BACKGROUND = "#c9c7bd"
+#: Most time bins in an allocation-over-time panel (lines are pooled beyond it).
+ALLOC_TIME_BINS = 25
 #: The metric the trajectory figures trace.
 CURVE_METRIC = "greedy_dist"
 #: Extra columns carried into cells.csv (from ``metrics.json``) but not plotted.
@@ -125,10 +172,102 @@ INK, INK_MUTED, GRID = "#1f1f1e", "#6b6a63", "#e6e5df"
 
 # ─── Collection ──────────────────────────────────────────────────────────────────
 
+def near_radius(basin_width: float, dim: int) -> float:
+    """Half-height radius of a needle: where its envelope ``exp(-b r / sqrt(d))``
+    is 3/4, i.e. the objective is halfway from the peak down to the plain. In
+    ``needles`` (``max(0.5 + 0.5 E, 0.75)``) and ``varied_height`` (``h (2E - 1)``)
+    alike the basin meets the plain at E = 1/2, so this is the same in both."""
+    return float(np.sqrt(float(dim)) * np.log(4.0 / 3.0) / float(basin_width))
+
+
+def allocation(X: np.ndarray, optima: np.ndarray, batch: np.ndarray | None,
+               basin_width: float, dim: int) -> dict:
+    """How one cell split its budget between the background and each optimum.
+
+    A sample is IN a basin when it is within ``basin_plain_radius(b, d) =
+    sqrt(d) ln 2 / b`` of an optimum (where the envelope meets the plain, the same
+    in both landscape kinds), and is credited to its nearest optimum. Returns
+
+    ``cat``              per sample: -1 for the background, else the rank of its
+                         optimum by this cell's final sample count (0 = most sampled),
+                         so draws can be averaged rank by rank
+    ``background_frac``  percent of samples on the background
+    ``wasted_lines``     percent of lines (batches) with no sample in any basin;
+                         None without a ``batch`` column
+    ``balance``          exp(entropy) / k of the in-basin counts over the k optima:
+                         1 = split evenly, 1/k = all on one; 0 with no in-basin sample
+    ``fair_share``       sum over optima of min(share of the budget, 1/k): budget
+                         spent inside basins, each optimum's credit capped at its
+                         fair 1/k. Penalises the background and piling onto one
+                         optimum alike; 1 only for an even split with no waste
+    """
+    k = len(optima)
+    r = basin_plain_radius(basin_width, dim)
+    D = np.linalg.norm(X[:, None, :] - optima[None, :, :], axis=2)
+    nearest, inside = D.argmin(axis=1), D.min(axis=1) <= r
+    counts = np.bincount(nearest[inside], minlength=k).astype(float)
+    rank = np.empty(k, int)
+    rank[np.argsort(-counts, kind="stable")] = np.arange(k)
+    balance = 0.0
+    if counts.sum():
+        p = counts[counts > 0] / counts.sum()
+        balance = float(np.exp(-(p * np.log(p)).sum()) / k)
+    wasted = None
+    if batch is not None:
+        _, line = np.unique(batch, return_inverse=True)
+        hit = np.bincount(line, weights=inside.astype(float)) > 0
+        wasted = 100.0 * float(1.0 - hit.mean())
+    return {"cat": np.where(inside, rank[nearest], -1),
+            "background_frac": 100.0 * float(1.0 - inside.mean()),
+            "wasted_lines": wasted, "balance": balance,
+            "fair_share": float(np.minimum(counts / len(X), 1.0 / k).sum()),
+            "basin_radius": float(r)}
+
+
+def allocation_curves(cat: np.ndarray, batch: np.ndarray | None, k: int
+                      ) -> dict[str, np.ndarray | None]:
+    """``fair_share``, ``balance`` and ``wasted_lines`` over the first t samples, for
+    every t (same definitions as ``allocation``, so the last entries match it).
+
+    ``wasted_lines`` at t is over the lines COMPLETED by t (before the first one
+    completes, over the lines started so far). None without a ``batch`` column."""
+    T = len(cat)
+    t = np.arange(1, T + 1, dtype=float)
+    C = np.cumsum(np.eye(k + 1)[cat + 1], axis=0)[:, 1:]  # (T, k) in-basin counts
+    fair = np.minimum(C / t[:, None], 1.0 / k).sum(axis=1)
+    tot = C.sum(axis=1, keepdims=True)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        P = np.where(tot > 0, C / np.maximum(tot, 1), 0.0)
+        H = -np.where(P > 0, P * np.log(np.where(P > 0, P, 1.0)), 0.0).sum(axis=1)
+    balance = np.where(tot[:, 0] > 0, np.exp(H) / k, 0.0)
+    wasted = None
+    if batch is not None:
+        _, line = np.unique(batch, return_inverse=True)
+        n_lines = line.max() + 1
+        idx = np.arange(T)
+        start = np.full(n_lines, T)
+        np.minimum.at(start, line, idx)
+        first_hit = np.full(n_lines, T)
+        np.minimum.at(first_hit, line[cat >= 0], idx[cat >= 0])
+        end = np.full(n_lines, -1)
+        np.maximum.at(end, line, idx)
+        ti = idx[:, None]
+        # Completed lines only (a line in progress would make a sawtooth); until the
+        # first line completes, the lines started so far stand in.
+        done = end[None, :] <= ti
+        some = done.any(axis=1, keepdims=True)
+        counted = np.where(some, done, start[None, :] <= ti)
+        wasted = 100.0 * ((counted & (first_hit[None, :] > ti)).sum(axis=1)
+                          / counted.sum(axis=1))
+    return {"fair": fair, "bal": balance, "wasted": wasted}
+
+
 def greedy_curve(target: str, dim: int, basin_width: float
-                 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float] | None:
-    """``(greedy_dist, running best f, needles found, found radius)`` after every
-    measured point of one cell, or None if unreadable.
+                 ) -> tuple[np.ndarray, ...] | None:
+    """``(greedy_dist, running best f, needles found, found radius, near_frac,
+    allocation)`` after every measured point of one cell, or None if unreadable.
+    ``near_frac`` is the percent of the first k samples within ``near_radius`` of
+    any optimum; ``allocation`` is the final-budget dict of ``allocation()``.
 
     ``D`` holds each optimum's distance to each sample; ``np.minimum.accumulate``
     turns it into "closest sample among the first k", and the mean over optima is
@@ -152,11 +291,15 @@ def greedy_curve(target: str, dim: int, basin_width: float
             or "f" not in df.columns):
         return None
     X = df[cols].to_numpy(float)
-    D = np.minimum.accumulate(
-        np.linalg.norm(X[:, None, :] - optima[None, :, :], axis=2), axis=0)  # (n_samples, k)
+    D_raw = np.linalg.norm(X[:, None, :] - optima[None, :, :], axis=2)  # (n_samples, k)
+    D = np.minimum.accumulate(D_raw, axis=0)
     radius = landscape_module(cfg.get("kind")).found_radius(basin_width, dim)
+    near = D_raw.min(axis=1) <= near_radius(basin_width, dim)
+    near_frac = 100.0 * np.cumsum(near) / np.arange(1, len(near) + 1)
+    batch = df["batch"].to_numpy() if "batch" in df.columns else None
     return (D.mean(axis=1), np.maximum.accumulate(df["f"].to_numpy(float)),
-            (D <= radius).sum(axis=1).astype(float), float(radius))
+            (D <= radius).sum(axis=1).astype(float), float(radius), near_frac,
+            {**allocation(X, optima, batch, basin_width, dim), "batch": batch})
 
 
 def collect(out_dir: str, manifest: dict) -> tuple[list[dict], list[dict]]:
@@ -178,23 +321,38 @@ def collect(out_dir: str, manifest: dict) -> tuple[list[dict], list[dict]]:
         got = greedy_curve(target, rec["dim"], rec["basin_width"])
         if got is None:
             continue
-        g, best, found, radius = got
+        g, best, found, radius, near, alloc = got
+        r_near = near_radius(rec["basin_width"], rec["dim"])
         m, land = rec.get("metrics", {}), rec.get("landscape", {})
         row = {"method": rec["method"], "cell": rec["cell"], "draw": rec["draw"],
                "dim": rec["dim"], "n_needles_true": rec["n_needles"],
                "basin_width": rec["basin_width"],
                "greedy_dist": round(float(g[-1]), 6),
                "needles_found": int(found[-1]),
-               "found_radius": round(radius, 6)}
+               "found_radius": round(radius, 6),
+               "near_frac": round(float(near[-1]), 4),
+               "near_radius": round(r_near, 6)}
         for key in (*METRICS, *EXTRA):
             if key != "greedy_dist":
                 row[key] = m.get(key)
+        row.update({
+            "fair_share": round(alloc["fair_share"], 6),
+            "balance": round(alloc["balance"], 6),
+            "wasted_lines": (None if alloc["wasted_lines"] is None
+                             else round(alloc["wasted_lines"], 4)),
+            "background_frac": round(alloc["background_frac"], 4),
+            "basin_radius": round(alloc["basin_radius"], 6)})
         x = np.arange(1, len(g) + 1, dtype=float)
         curves.append({"method": rec["method"], "dim": rec["dim"],
                        "n_needles_true": rec["n_needles"],
                        "basin_width": rec["basin_width"], "draw": rec["draw"],
                        "x": x, "f": x / cell_budget(manifest, rec["dim"]), "y": g,
-                       "best": best, "found": found, "found_radius": radius})
+                       "best": best, "found": found, "found_radius": radius,
+                       "near": near, "near_radius": r_near,
+                       "cat": alloc["cat"], "batch": alloc["batch"],
+                       "basin_radius": alloc["basin_radius"],
+                       **allocation_curves(alloc["cat"], alloc["batch"],
+                                           int(rec["n_needles"]))})
         row.update({
             "separation_achieved": land.get("separation_achieved"),
             "prominence_target_met": land.get("prominence_target_met"),
@@ -576,7 +734,10 @@ def _traj_grid(curves: list[dict], methods: list[str], manifest: dict,
                path: str, *, metric: str = CURVE_METRIC,
                better: str = "lower", width: float | None = None,
                draw: int | None = None, ci: float | None = None,
-               n_boot: int = DEFAULT_N_BOOT, rng=None, count: bool = False) -> None:
+               n_boot: int = DEFAULT_N_BOOT, rng=None, count: bool = False,
+               ylim: tuple[float, float] | None = None,
+               radius_key: str | None = None,
+               radius_name: str | None = None) -> None:
     """Row per dim, column per needle count, one line per method (mean over
     draws unless ``draw`` picks one, and over sharpness unless ``width`` picks
     one). The by-axis view marginalises, which hides interactions; this keeps
@@ -585,7 +746,10 @@ def _traj_grid(curves: list[dict], methods: list[str], manifest: dict,
     With ``ci`` set, a mean line gets its pointwise bootstrap CI as a band (curves
     resampled whole, see ``_pool_ci``); a single draw has no band. ``count`` is for
     a needles-found curve: each column's y axis runs 0..n, and each row is labelled
-    with its found radius (one per dim at a fixed ``width``)."""
+    with its found radius (one per dim at a fixed ``width``). ``ylim`` fixes every
+    panel's y range; ``radius_key`` labels rows with that radius instead, named
+    ``radius_name`` (default r½).
+    """
     plt = _plt()
     if width is not None:
         curves = [c for c in curves if np.isclose(float(c["basin_width"]), width)]
@@ -626,14 +790,18 @@ def _traj_grid(curves: list[dict], methods: list[str], manifest: dict,
             _style(ax)
             if count:
                 ax.set_ylim(-0.03 * n, 1.05 * n)
+            elif ylim is not None:
+                ax.set_ylim(*ylim)
             if i == 0:
                 ax.set_title(f"n = {n}", fontsize=10)
             if j == 0:
                 label = f"dim {d}"
-                radii = {c["found_radius"] for c in curves
-                         if c["dim"] == d and "found_radius" in c}
-                if count and len(radii) == 1:
-                    label += f"\nr = {radii.pop():.3g}"
+                rkey = radius_key or "found_radius"
+                radii = {round(c[rkey], 9) for c in curves
+                         if c["dim"] == d and rkey in c}
+                if (count or radius_key) and len(radii) == 1:
+                    name = radius_name or ("r½" if radius_key else "r")
+                    label += f"\n{name} = {radii.pop():.3g}"
                 ax.set_ylabel(label, fontsize=10)
             if i == len(dims) - 1:
                 ax.set_xlabel("measured points", fontsize=9)
@@ -676,7 +844,7 @@ SINGLE_TRIAL = 1
 
 
 def _sampling_trajectories(sub, curves: list[dict], methods: list[str], *, ci: float,
-                           n_boot: int, rng) -> None:
+                           n_boot: int, rng, near: bool = False) -> None:
     """The block under a sampling map: row 1 running best f, row 2 greedy_dist;
     columns are single draws (no averaging) then the mean over every finished draw
     with a bootstrap CI. One line per method.
@@ -694,9 +862,11 @@ def _sampling_trajectories(sub, curves: list[dict], methods: list[str], *, ci: f
     complete = [d for d in sorted(by_draw) if set(shown) <= set(by_draw[d])]
     singles = complete[:SAMPLING_SINGLE_DRAWS]
     n_cols = SAMPLING_SINGLE_DRAWS + 1
-    axes = sub.subplots(2, n_cols, sharex=True, squeeze=False)
     rows = [("best", "running best f (noiseless)", "higher"),
             ("y", CURVE_METRIC, "lower")]
+    if near:
+        rows.append(("near", "% of points near\nan optimum", "higher"))
+    axes = sub.subplots(len(rows), n_cols, sharex=True, squeeze=False)
     for i, (key, label, better) in enumerate(rows):
         for j in range(n_cols):
             ax = axes[i][j]
@@ -730,15 +900,17 @@ def _sampling_trajectories(sub, curves: list[dict], methods: list[str], *, ci: f
                 ax.set_title(title, fontsize=9.5)
             if j == 0:
                 ax.set_ylabel(f"{label}\n({better} is better)", fontsize=9)
-            if i == 1:
+            if i == len(rows) - 1:
                 ax.set_xlabel("measured points")
+            if key == "near":
+                ax.set_ylim(-2, 102)
     handles = [plt.Line2D([], [], color=colors[m], lw=2) for m in shown]
     sub.legend(handles, shown, loc="outside upper center", ncol=len(shown),
                frameon=False)
 
 
 def _sampling_maps(out_dir: str, methods: list[str], sdir: str, curves: list[dict],
-                   *, ci: float, n_boot: int, seed: int) -> list[str]:
+                   *, ci: float, n_boot: int, seed: int, near: bool = False) -> list[str]:
     """Where each method sampled, one figure per 2-D landscape configuration.
 
     Draw 1 only (any draw would do; every method on a draw sees the same landscape).
@@ -747,6 +919,10 @@ def _sampling_maps(out_dir: str, methods: list[str], sdir: str, curves: list[dic
     ``f`` on the same scale), so it reads as a see-through ring on the map: a ring
     darker than its surroundings sits on a peak. Under the maps, the running best f
     and greedy_dist trajectories on this configuration (``_sampling_trajectories``).
+
+    ``near`` writes the ``sampling_near_<cell>.png`` variant instead: a circle of
+    ``near_radius`` round every true optimum, each panel titled with the percent of
+    that method's points inside one, and a third trajectory row for that percent.
     Returns the files written."""
     import pandas as pd
     from matplotlib.colors import LinearSegmentedColormap, Normalize
@@ -768,7 +944,9 @@ def _sampling_maps(out_dir: str, methods: list[str], sdir: str, curves: list[dic
         if not shown:
             continue
         with open(os.path.join(cells[shown[0]], "ensemble_config.json")) as f:
-            fn = fn_from_config(json.load(f))
+            cfg = json.load(f)
+        fn = fn_from_config(cfg)
+        optima = np.asarray(cfg.get("pinned_optima") or [], dtype=float).reshape(-1, 2)
         g = np.linspace(0.0, 1.0, SAMPLING_GRID_N)
         gx, gy = np.meshgrid(g, g)
         Z = np.asarray(fn.predict(np.column_stack([gx.ravel(), gy.ravel()])),
@@ -779,9 +957,11 @@ def _sampling_maps(out_dir: str, methods: list[str], sdir: str, curves: list[dic
         cmap = LinearSegmentedColormap.from_list("seq", SEQUENTIAL)
 
         t0 = next(t for t in tasks if t["name"] == name)
-        fig = plt.figure(figsize=(3.3 * len(shown) + 0.9, 3.6 + SAMPLING_TRAJ_H),
+        r_near = near_radius(float(t0["basin_width"]), SAMPLING_DIM)
+        traj_h = SAMPLING_TRAJ_H * (1.5 if near else 1.0)
+        fig = plt.figure(figsize=(3.3 * len(shown) + 0.9, 3.6 + traj_h),
                          layout="constrained")
-        top, bottom = fig.subfigures(2, 1, height_ratios=[3.6, SAMPLING_TRAJ_H],
+        top, bottom = fig.subfigures(2, 1, height_ratios=[3.6, traj_h],
                                      hspace=0.04)
         axes = top.subplots(1, len(shown), squeeze=False)
         im = None
@@ -791,7 +971,15 @@ def _sampling_maps(out_dir: str, methods: list[str], sdir: str, curves: list[dic
             p = pts[m]
             ax.scatter(p["x0"], p["x1"], c=cmap(norm(p["f"].to_numpy(float))), s=16,
                        edgecolors=INK, linewidths=0.5, zorder=3)
-            ax.set_title(f"{m}  ({len(p)} points)", fontsize=10)
+            title = f"{m}  ({len(p)} points)"
+            if near and len(optima):
+                for c in optima:
+                    ax.add_patch(plt.Circle(c, r_near, fill=False, ec="#eb6834",
+                                            lw=1.4, ls="--", zorder=4))
+                Xp = p[["x0", "x1"]].to_numpy(float)
+                d_min = np.linalg.norm(Xp[:, None, :] - optima[None], axis=2).min(axis=1)
+                title += f"\n{100.0 * np.mean(d_min <= r_near):.1f}% within r½"
+            ax.set_title(title, fontsize=10)
             ax.set_xlim(0, 1)
             ax.set_ylim(0, 1)
             ax.set_aspect("equal")
@@ -803,18 +991,323 @@ def _sampling_maps(out_dir: str, methods: list[str], sdir: str, curves: list[dic
                      label="objective (noiseless)")
         top.suptitle(f"Where each method sampled — dim {SAMPLING_DIM}, "
                      f"n = {t0['n_needles']}, b = {float(t0['basin_width']):g}, draw 1. "
-                     "Each point is filled with the landscape's colour at that point.",
+                     "Each point is filled with the landscape's colour at that point."
+                     + (f"\nDashed circles: half-height radius r½ = {r_near:.3g} round "
+                        "each optimum." if near else ""),
                      fontsize=10.5)
         _sampling_trajectories(
             bottom, [c for c in curves if c["dim"] == SAMPLING_DIM
                      and c["n_needles_true"] == int(t0["n_needles"])
                      and np.isclose(float(c["basin_width"]), float(t0["basin_width"]))],
-            methods, ci=ci, n_boot=n_boot, rng=rng)
-        path = os.path.join(sdir, f"sampling_{name}.png")
+            methods, ci=ci, n_boot=n_boot, rng=rng, near=near)
+        prefix = "sampling_near_" if near else "sampling_"
+        path = os.path.join(sdir, f"{prefix}{name}.png")
         fig.savefig(path, dpi=140, bbox_inches="tight")
         plt.close(fig)
         written.append(os.path.basename(path))
     return written
+
+
+def _pareto_mask(xy: np.ndarray) -> np.ndarray:
+    """True where no other point is >= in both coordinates and > in one (both
+    higher-is-better)."""
+    keep = np.ones(len(xy), bool)
+    for i, p in enumerate(xy):
+        dominated = (xy >= p).all(axis=1) & (xy > p).any(axis=1)
+        keep[i] = not dominated.any()
+    return keep
+
+
+def _tradeoff(rows: list[dict], methods: list[str], manifest: dict, path: str,
+              *, width: float, ci: float, n_boot: int, rng, x: dict, y: dict,
+              row_label, title: str, hline=None) -> None:
+    """Pareto-style trade-off of two end-of-budget metrics, one point per method.
+    Row per dim, column per needle count, at one sharpness. Faint dots are single
+    draws; the large marker is the mean over draws with bootstrap CIs on both axes.
+    The dashed line joins the methods whose means no other method beats on both axes.
+
+    ``x`` / ``y``: ``key`` (row column), ``label``, ``higher`` (is better), ``lim``
+    (n -> axis range) and, for an integer metric, ``jitter`` (sideways spread of the
+    single draws, as a fraction of n). ``row_label(d)`` heads each row; ``hline(n)``
+    draws a dotted reference level on the y axis."""
+    plt = _plt()
+    colors = _method_colors(methods)
+    rows = [r for r in rows if np.isclose(float(r["basin_width"]), width)]
+    dims = sorted({r["dim"] for r in rows})
+    counts = sorted({r["n_needles_true"] for r in rows})
+    if not (dims and counts):
+        return
+    fig, axes = plt.subplots(len(dims), len(counts),
+                             figsize=(3.2 * len(counts) + 0.6, 2.9 * len(dims) + 0.8),
+                             sharey=True, squeeze=False)
+    jit = np.random.default_rng(0)
+    sign = np.array([1.0 if x["higher"] else -1.0, 1.0 if y["higher"] else -1.0])
+    for i, d in enumerate(dims):
+        for j, n in enumerate(counts):
+            ax = axes[i][j]
+            means = []
+            for m in methods:
+                mine = [r for r in rows if r["method"] == m and r["dim"] == d
+                        and r["n_needles_true"] == n and r.get(x["key"]) is not None
+                        and r.get(y["key"]) is not None]
+                if not mine:
+                    continue
+                xv = np.array([r[x["key"]] for r in mine], float)
+                yv = np.array([r[y["key"]] for r in mine], float)
+                spread = jit.uniform(-1, 1, len(xv)) * x.get("jitter", 0.0) * n
+                ax.scatter(xv + spread, yv, s=10, color=colors[m], alpha=0.3, lw=0,
+                           zorder=2)
+                mx, my = float(xv.mean()), float(yv.mean())
+                xlo, xhi = _boot_ci(xv, ci, n_boot, rng)
+                ylo, yhi = _boot_ci(yv, ci, n_boot, rng)
+                xerr = None if np.isnan(xlo) else [[mx - xlo], [xhi - mx]]
+                yerr = None if np.isnan(ylo) else [[my - ylo], [yhi - my]]
+                ax.errorbar(mx, my, xerr=xerr, yerr=yerr, color=colors[m], marker="o",
+                            ms=8, mec="white", mew=1.5, elinewidth=1.2, capsize=0,
+                            zorder=4, label=m)
+                means.append((mx, my))
+            if means:
+                xy = np.array(means)
+                front = xy[_pareto_mask(xy * sign)]
+                front = front[np.argsort(front[:, 0])]
+                ax.plot(front[:, 0], front[:, 1], color=INK_MUTED, lw=1.0, ls="--",
+                        zorder=3)
+            if hline is not None:
+                ax.axhline(hline(n), color=INK_MUTED, lw=0.9, ls=":", zorder=1)
+            ax.set_xlim(*x["lim"](n))
+            ax.set_ylim(*y["lim"](n))
+            _style(ax)
+            if i == 0:
+                ax.set_title(f"n = {n}", fontsize=10)
+            if j == 0:
+                ax.set_ylabel(f"{row_label(d)}\n{y['label']}", fontsize=9.5)
+            if i == len(dims) - 1:
+                ax.set_xlabel(x["label"], fontsize=9)
+    handles, labels = [], []
+    for row in axes:
+        for ax in row:
+            for h, lb in zip(*ax.get_legend_handles_labels()):
+                if lb not in labels:
+                    handles.append(h)
+                    labels.append(lb)
+    order = [labels.index(m) for m in methods if m in labels]
+    fig.legend([handles[k] for k in order], [labels[k] for k in order],
+               loc="upper center", ncol=len(order), frameon=False,
+               bbox_to_anchor=(0.5, 1.0))
+    corner = (("right" if x["higher"] else "left") + " and "
+              + ("up" if y["higher"] else "down"))
+    fig.suptitle(f"{title}, end of budget — b = {width:g}: mean over "
+                 f"{manifest.get('n_draws', '?')} draw(s), {int(round(ci * 100))}% "
+                 "bootstrap CIs, faint dots = single draws,\n"
+                 f"dashed = non-dominated methods ({corner} is better)",
+                 fontsize=10.5, y=1.05)
+    fig.tight_layout(rect=(0, 0, 1, 0.97))
+    fig.savefig(path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+
+
+def _found_vs_near(rows: list[dict], methods: list[str], manifest: dict, path: str,
+                   *, width: float, ci: float, n_boot: int, rng) -> None:
+    """Needles found (x, coverage) against the percent of measured points within the
+    half-height radius of an optimum (y, exploitation); up-and-right is better."""
+    _tradeoff(rows, methods, manifest, path, width=width, ci=ci, n_boot=n_boot,
+              rng=rng, title="Needles found vs. % of points near an optimum",
+              x={"key": "needles_found", "label": "needles found (final)",
+                 "higher": True, "lim": lambda n: (-0.05 * n, 1.08 * n),
+                 "jitter": 0.03},
+              y={"key": "near_frac", "label": "% points within r½", "higher": True,
+                 "lim": lambda n: (-2, 102)},
+              row_label=lambda d: f"dim {d}\nr½ = {near_radius(width, d):.3g}")
+
+
+def _waste_vs_balance(rows: list[dict], methods: list[str], manifest: dict, path: str,
+                      *, width: float, ci: float, n_boot: int, rng) -> None:
+    """Percent of samples on the background (x, waste) against how evenly the
+    in-basin samples split across the optima (y, balance); up-and-left is better.
+    Random search is balanced but wasteful (top right); a method that piles onto one
+    optimum sits low, near the dotted 1/n line."""
+    _tradeoff(rows, methods, manifest, path, width=width, ci=ci, n_boot=n_boot,
+              rng=rng, title="Wasted samples vs. balance across optima",
+              x={"key": "background_frac", "label": "% samples on the background",
+                 "higher": False, "lim": lambda n: (-2, 102)},
+              y={"key": "balance", "label": "balance", "higher": True,
+                 "lim": lambda n: (-0.03, 1.05)},
+              row_label=lambda d: f"dim {d}\nr₀ = {basin_plain_radius(width, d):.3g}",
+              hline=lambda n: 1.0 / n)
+
+
+def _vs_near(rows: list[dict], methods: list[str], manifest: dict, path: str, *,
+             width: float, ci: float, n_boot: int, rng, key: str, label: str,
+             hline=None) -> None:
+    """``key`` (y, higher is better) against the percent of points within r½ of an
+    optimum (x, exploitation); up-and-right is better. near_frac rewards piling
+    onto one needle, so the y axis says whether those near points were shared out."""
+    _tradeoff(rows, methods, manifest, path, width=width, ci=ci, n_boot=n_boot,
+              rng=rng, title=f"{label} vs. % of points near an optimum",
+              x={"key": "near_frac", "label": "% points within r½", "higher": True,
+                 "lim": lambda n: (-2, 102)},
+              y={"key": key, "label": label, "higher": True,
+                 "lim": lambda n: (-0.03, 1.05)},
+              row_label=lambda d: f"dim {d}\nr½ = {near_radius(width, d):.3g}",
+              hline=hline)
+
+
+def _rank_colors(k: int) -> list[str]:
+    """``k`` optimum ranks -> the sequential ramp, darkest = most sampled."""
+    from matplotlib.colors import LinearSegmentedColormap, to_hex
+
+    cmap = LinearSegmentedColormap.from_list("seq", SEQUENTIAL[1:][::-1])
+    return [to_hex(cmap(t)) for t in (np.linspace(0, 1, k) if k > 1 else [0.0])]
+
+
+def _shares(cat: np.ndarray, k: int) -> np.ndarray:
+    """``[background, rank 1, ..., rank k]`` shares of the samples in ``cat``."""
+    return np.bincount(cat + 1, minlength=k + 1)[:k + 1] / max(len(cat), 1)
+
+
+def _allocation_legend(fig, k_max: int) -> None:
+    from matplotlib.patches import Patch
+
+    ramp = _rank_colors(k_max)
+    handles = [Patch(color=BACKGROUND, label="background (no basin)"),
+               Patch(color=ramp[0], label="most-sampled optimum")]
+    if k_max > 1:
+        handles.append(Patch(color=ramp[-1], label="least-sampled optimum"))
+    fig.legend(handles=handles, loc="upper center", ncol=len(handles), frameon=False,
+               bbox_to_anchor=(0.5, 1.0))
+
+
+def _allocation_bars(curves: list[dict], methods: list[str], manifest: dict,
+                     path: str, *, width: float) -> None:
+    """Row per dim, column per needle count, one stacked bar per method: the share
+    of its whole budget on the background (grey, top) and on each optimum, optima
+    ranked per draw by how many samples they got (darkest = most). Ranks, not
+    identities, are averaged over draws — optimum labels mean nothing across draws.
+    An even split with no waste is k equal blue blocks; neglect shows as pale
+    blocks shrinking to nothing. The number over each bar is its mean fair_share."""
+    plt = _plt()
+    curves = [c for c in curves if np.isclose(float(c["basin_width"]), width)]
+    dims = sorted({c["dim"] for c in curves})
+    counts = sorted({c["n_needles_true"] for c in curves})
+    shown = [m for m in methods if any(c["method"] == m for c in curves)]
+    if not (dims and counts and shown):
+        return
+    fig, axes = plt.subplots(len(dims), len(counts),
+                             figsize=(0.75 * len(shown) * len(counts) + 1.4,
+                                      2.7 * len(dims) + 0.9),
+                             sharey=True, squeeze=False)
+    for i, d in enumerate(dims):
+        for j, n in enumerate(counts):
+            ax = axes[i][j]
+            ramp = _rank_colors(n)
+            for b, m in enumerate(shown):
+                group = [c for c in curves if c["method"] == m and c["dim"] == d
+                         and c["n_needles_true"] == n]
+                if not group:
+                    continue
+                S = 100.0 * np.mean([_shares(c["cat"], n) for c in group], axis=0)
+                bottom = 0.0
+                for r in range(n):
+                    ax.bar(b, S[r + 1], bottom=bottom, color=ramp[r], width=0.72,
+                           edgecolor="white", linewidth=0.4 if n <= 4 else 0.0)
+                    bottom += S[r + 1]
+                ax.bar(b, S[0], bottom=bottom, color=BACKGROUND, width=0.72)
+                fair = np.mean([np.minimum(_shares(c["cat"], n)[1:], 1.0 / n).sum()
+                                for c in group])
+                ax.text(b, 101.5, f"{fair:.2f}", ha="center", va="bottom", fontsize=7,
+                        color=INK_MUTED)
+            ax.set_xticks(range(len(shown)), shown, rotation=40, ha="right",
+                          fontsize=8)
+            ax.set_ylim(0, 110)
+            ax.set_yticks([0, 25, 50, 75, 100])
+            ax.axhline(100.0, color=INK_MUTED, lw=0.6)
+            ax.grid(axis="y", color=GRID, lw=0.8)
+            ax.set_axisbelow(True)
+            if i == 0:
+                ax.set_title(f"n = {n}", fontsize=10)
+            if j == 0:
+                ax.set_ylabel(f"dim {d}\nr₀ = {basin_plain_radius(width, d):.3g}\n"
+                              "% of samples", fontsize=9.5)
+            if i < len(dims) - 1:
+                ax.tick_params(labelbottom=False)
+    _allocation_legend(fig, max(counts))
+    fig.suptitle(f"Where the budget went — b = {width:g}: share of samples per "
+                 f"optimum basin (radius r₀) and on the background, mean over "
+                 f"{manifest.get('n_draws', '?')} draw(s).\nOptima ranked by samples "
+                 "within each draw; number over a bar = fair_share", fontsize=10.5,
+                 y=1.06)
+    fig.tight_layout(rect=(0, 0, 1, 0.96))
+    fig.savefig(path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+
+
+def _line_shares(c: dict, k: int) -> np.ndarray:
+    """``(n_lines, k + 1)``: each line's (batch's) shares, ``_shares`` order. Without
+    a ``batch`` column, consecutive blocks of the campaign's batch size stand in."""
+    cat = c["cat"]
+    if c.get("batch") is not None:
+        _, line = np.unique(c["batch"], return_inverse=True)
+    else:
+        line = np.arange(len(cat)) // max(int(c.get("batch_size", 1)), 1)
+    return np.vstack([_shares(cat[line == t], k) for t in range(line.max() + 1)])
+
+
+def _allocation_over_time(curves: list[dict], methods: list[str], manifest: dict,
+                          path: str, *, width: float) -> None:
+    """Row per (dim, n), column per method: stacked shares of EACH LINE (batch) on
+    the background and on each optimum, over the budget. Optima are ranked by the
+    draw's final counts, so a rank keeps its colour along the run. Mean over draws,
+    truncated to the lines every draw reached; past ``ALLOC_TIME_BINS`` lines,
+    consecutive lines are pooled into that many bins."""
+    plt = _plt()
+    curves = [c for c in curves if np.isclose(float(c["basin_width"]), width)]
+    shown = [m for m in methods if any(c["method"] == m for c in curves)]
+    slices = sorted({(c["dim"], c["n_needles_true"]) for c in curves})
+    if not (shown and slices):
+        return
+    bsize = int(manifest.get("batch_size", 1))
+    fig, axes = plt.subplots(len(slices), len(shown),
+                             figsize=(2.7 * len(shown) + 0.8, 1.9 * len(slices) + 1.0),
+                             sharey=True, squeeze=False)
+    for i, (d, n) in enumerate(slices):
+        ramp = _rank_colors(n)
+        for j, m in enumerate(shown):
+            ax = axes[i][j]
+            group = [c for c in curves if c["method"] == m and c["dim"] == d
+                     and c["n_needles_true"] == n]
+            if group:
+                L = [_line_shares({**c, "batch_size": bsize}, n) for c in group]
+                T = min(len(s) for s in L)
+                S = 100.0 * np.mean([s[:T] for s in L], axis=0)  # (T, k + 1)
+                # Pool consecutive lines so long budgets stay readable.
+                per = int(np.ceil(T / ALLOC_TIME_BINS))
+                edges = np.arange(0, T, per)
+                S = np.add.reduceat(S, edges, axis=0) / np.diff(np.append(edges, T))[:, None]
+                xs = np.minimum(edges + per, T) * bsize
+                ax.stackplot(xs, *[S[:, r + 1] for r in range(n)], S[:, 0],
+                             colors=[*ramp, BACKGROUND], lw=0, step="mid")
+                ax.set_xlim(xs[0], xs[-1])
+            ax.set_ylim(0, 100)
+            ax.set_yticks([0, 50, 100])
+            ax.tick_params(labelsize=8)
+            for side in ("top", "right"):
+                ax.spines[side].set_visible(False)
+            if i == 0:
+                ax.set_title(m, fontsize=10)
+            if j == 0:
+                ax.set_ylabel(f"dim {d}, n = {n}\n% of line", fontsize=9)
+            if i == len(slices) - 1:
+                ax.set_xlabel("measured points", fontsize=9)
+    _allocation_legend(fig, max(n for _, n in slices))
+    fig.suptitle(f"Where each line went, over the budget — b = {width:g}: share of "
+                 f"each line (batch of {bsize}; long runs pooled into ≤ "
+                 f"{ALLOC_TIME_BINS} bins) on each optimum basin and on the background, "
+                 f"mean over {manifest.get('n_draws', '?')} draw(s).\nOptima ranked by "
+                 "the draw's final sample counts (darkest = most sampled)",
+                 fontsize=10.5, y=1.04)
+    fig.tight_layout(rect=(0, 0, 1, 0.97))
+    fig.savefig(path, dpi=140, bbox_inches="tight")
+    plt.close(fig)
 
 
 # ─── Entry point ─────────────────────────────────────────────────────────────────
@@ -868,7 +1361,28 @@ def summarize(out_dir: str, *, ci: float = DEFAULT_CI, n_boot: int = DEFAULT_N_B
     band = dict(ci=ci, n_boot=n_boot, rng=np.random.default_rng(seed + 3))
     found_curves = [{**c, "y": c["found"]} for c in curves]
     found_kw = dict(metric="needles found", better="higher", count=True)
+    near_curves = [{**c, "y": c["near"]} for c in curves]
+    near_kw = dict(metric="% of measured points within r½ of an optimum",
+                   better="higher", ylim=(-2, 102), radius_key="near_radius")
+    pareto_rng = np.random.default_rng(seed + 4)
+    basin_kw = dict(radius_key="basin_radius", radius_name="r₀")
+    #: (file stem, curve key, label, better, y range) for the allocation grids.
+    alloc_grids = [
+        ("fair_share", "fair", "fair_share", "higher", (-0.03, 1.05)),
+        ("balance", "bal", "balance across optima", "higher", (-0.03, 1.05)),
+        ("wasted_lines", "wasted", "% of lines entirely on the background", "lower",
+         (-2, 102)),
+    ]
     for w in widths:
+        for stem, key, label, better, lim in alloc_grids:
+            sub = [{**c, "y": c[key]} for c in curves if c.get(key) is not None]
+            akw = dict(metric=label, better=better, ylim=lim, **basin_kw)
+            _traj_grid(sub, methods, manifest,
+                       os.path.join(sdir, f"{stem}_grid_b{w:g}.png"), width=w,
+                       **akw, **band)
+            _traj_grid(sub, methods, manifest,
+                       os.path.join(sdir, f"{stem}_grid_b{w:g}_trial{SINGLE_TRIAL}.png"),
+                       width=w, draw=SINGLE_TRIAL, **akw)
         _traj_grid(curves, methods, manifest,
                    os.path.join(sdir, f"greedy_over_time_grid_b{w:g}.png"), width=w,
                    **band)
@@ -881,10 +1395,36 @@ def summarize(out_dir: str, *, ci: float = DEFAULT_CI, n_boot: int = DEFAULT_N_B
         _traj_grid(found_curves, methods, manifest,
                    os.path.join(sdir, f"needles_found_grid_b{w:g}_trial{SINGLE_TRIAL}.png"),
                    width=w, draw=SINGLE_TRIAL, **found_kw)
+        _traj_grid(near_curves, methods, manifest,
+                   os.path.join(sdir, f"near_frac_grid_b{w:g}.png"), width=w,
+                   **near_kw, **band)
+        _traj_grid(near_curves, methods, manifest,
+                   os.path.join(sdir, f"near_frac_grid_b{w:g}_trial{SINGLE_TRIAL}.png"),
+                   width=w, draw=SINGLE_TRIAL, **near_kw)
+        _found_vs_near(rows, methods, manifest,
+                       os.path.join(sdir, f"found_vs_near_b{w:g}.png"), width=w,
+                       ci=ci, n_boot=n_boot, rng=pareto_rng)
+        _waste_vs_balance(rows, methods, manifest,
+                          os.path.join(sdir, f"waste_vs_balance_b{w:g}.png"), width=w,
+                          ci=ci, n_boot=n_boot, rng=pareto_rng)
+        _vs_near(rows, methods, manifest,
+                 os.path.join(sdir, f"fair_share_vs_near_b{w:g}.png"), width=w,
+                 ci=ci, n_boot=n_boot, rng=pareto_rng, key="fair_share",
+                 label="fair_share")
+        _vs_near(rows, methods, manifest,
+                 os.path.join(sdir, f"balance_vs_near_b{w:g}.png"), width=w,
+                 ci=ci, n_boot=n_boot, rng=pareto_rng, key="balance",
+                 label="balance", hline=lambda n: 1.0 / n)
+        _allocation_bars(curves, methods, manifest,
+                         os.path.join(sdir, f"allocation_b{w:g}.png"), width=w)
+        _allocation_over_time(curves, methods, manifest,
+                              os.path.join(sdir, f"allocation_over_time_b{w:g}.png"),
+                              width=w)
     _traj_grid([{**c, "y": c["best"]} for c in curves], methods, manifest,
                os.path.join(sdir, "best_f_over_time_grid.png"),
                metric="running best f (noiseless)", better="higher", **band)
     sampling = _sampling_maps(out_dir, methods, sdir, curves, **kw)
+    sampling_near = _sampling_maps(out_dir, methods, sdir, curves, near=True, **kw)
 
     n_expected = manifest["n_tasks"]
     dims_all = sorted({int(d) for d in manifest["grid"]["dims"]})
@@ -931,14 +1471,21 @@ def summarize(out_dir: str, *, ci: float = DEFAULT_CI, n_boot: int = DEFAULT_N_B
         "",
         "## Headline (all landscapes)",
         "",
-        "| method | cells | greedy_dist | optima visited |",
-        "|---|---|---|---|",
+        "| method | cells | greedy_dist | optima visited | fair_share | balance "
+        "| % wasted lines |",
+        "|---|---|---|---|---|---|---|",
     ]
     for r in sorted(agg_m, key=lambda r: methods.index(r["method"])):
         lines.append(f"| {r['method']} | {r['n_cells']} | {_fmt(r, 'greedy_dist')} | "
-                     f"{_fmt(r, 'frac_optima_visited')} |")
+                     f"{_fmt(r, 'frac_optima_visited')} | {_fmt(r, 'fair_share')} | "
+                     f"{_fmt(r, 'balance')} | {_fmt(r, 'wasted_lines', 1)} |")
     lines += ["", f"Means with {int(ci * 100)}% bootstrap intervals over cells. Lower "
-              "is better except *optima visited*.", "",
+              "is better for greedy_dist and wasted lines, higher for the rest. "
+              "*fair_share*, *balance* and *wasted lines* score how the budget was "
+              "split between the background and each optimum's basin (radius "
+              "r₀ = sqrt(d) ln 2 / b, where the needle meets the plain); see the "
+              "allocation figures. At b = 2.2 with many needles the basins cover most "
+              "of the cube and these saturate.", "",
               f"## Paired against `{ref}` (all landscapes)", "",
               "Difference = method − reference on the same landscape (negative is "
               "better for the distances). Win rate = share of landscapes "
@@ -980,6 +1527,55 @@ def summarize(out_dir: str, *, ci: float = DEFAULT_CI, n_boot: int = DEFAULT_N_B
         *[f"![needles found, b = {w:g}](needles_found_grid_b{w:g}.png)" for w in widths],
         *[f"![needles found, b = {w:g}, draw {SINGLE_TRIAL} only]"
           f"(needles_found_grid_b{w:g}_trial{SINGLE_TRIAL}.png)" for w in widths],
+        *[f"![% points near an optimum, b = {w:g}](near_frac_grid_b{w:g}.png)"
+          for w in widths],
+        *[f"![% points near an optimum, b = {w:g}, draw {SINGLE_TRIAL} only]"
+          f"(near_frac_grid_b{w:g}_trial{SINGLE_TRIAL}.png)" for w in widths],
+        "",
+        "*Near* = within the half-height radius r½ = sqrt(d) ln(4/3) / b of a true "
+        "optimum (where the needle is halfway from peak to plain). The trade-off "
+        "figures put it against needles found, one point per method:",
+        "",
+        *[f"![needles found vs % near, b = {w:g}](found_vs_near_b{w:g}.png)"
+          for w in widths],
+        "",
+        "## Allocation — waste and balance",
+        "",
+        "Each sample is credited to its nearest optimum if it lies within that "
+        "optimum's basin (r₀), else to the background. *Balance* is exp(entropy)/n "
+        "of the in-basin counts (1 = even, 1/n = all on one optimum; dotted line). "
+        "Random search looks balanced only because it scatters, so it is read "
+        "against waste — up and left is better:",
+        "",
+        *[f"![waste vs balance, b = {w:g}](waste_vs_balance_b{w:g}.png)"
+          for w in widths],
+        "",
+        "The three allocation metrics over the budget (computed on the first t "
+        "samples; wasted lines over the lines completed so far):",
+        "",
+        *[f"![{s}, b = {w:g}]({s}_grid_b{w:g}.png)"
+          for s in ("fair_share", "balance", "wasted_lines") for w in widths],
+        *[f"![{s}, b = {w:g}, draw {SINGLE_TRIAL} only]"
+          f"({s}_grid_b{w:g}_trial{SINGLE_TRIAL}.png)"
+          for s in ("fair_share", "balance", "wasted_lines") for w in widths],
+        "",
+        "Against % of points within r½ (up and right is better): does a method's "
+        "exploitation spread across the optima, or pile onto one?",
+        "",
+        *[f"![{s} vs % near, b = {w:g}]({s}_vs_near_b{w:g}.png)"
+          for s in ("fair_share", "balance") for w in widths],
+        "",
+        "Where the whole budget went, optima ranked per draw by samples received "
+        "(darkest = most); the number over each bar is fair_share:",
+        "",
+        *[f"![allocation, b = {w:g}](allocation_b{w:g}.png)" for w in widths],
+        "",
+        "The same split line by line over the budget — when a method settles on a "
+        "few optima and stops visiting the rest:",
+        "",
+        *[f"![allocation over time, b = {w:g}](allocation_over_time_b{w:g}.png)"
+          for w in widths],
+        "",
         "![running best faceted](best_f_over_time_grid.png)",
         "![all trajectories](greedy_over_time_all.png)",
         "",
@@ -994,7 +1590,10 @@ def summarize(out_dir: str, *, ci: float = DEFAULT_CI, n_boot: int = DEFAULT_N_B
            "configuration: two single draws (the lowest-numbered draws every method "
            "finished, one line per method, no averaging) and the mean over every "
            f"finished draw with a {int(ci * 100)}% bootstrap CI.",
-           "", *[f"![{f}]({f})" for f in sampling], ""] if sampling else
+           "", *[f"![{f}]({f})" for f in sampling], "",
+           "The same maps with the half-height radius r½ drawn round every optimum "
+           "and a third row, % of points within r½:", "",
+           *[f"![{f}]({f})" for f in sampling_near], ""] if sampling else
           [f"Drawn only for {SAMPLING_DIM}-D landscapes; this campaign has none.", ""]),
     ]
     if short:
