@@ -307,7 +307,7 @@ def draw_search_bands(ax, n_points, n_init=0, zoom_starts=None,
 
 
 def draw_needle_leashes(ax, Y, needle_indices, declared_samples=None,
-                        activation_starts=None) -> None:
+                        activation_starts=None, sample_activations=None) -> None:
     """Lollipop-and-leash needle markers, shared with the GUI's convergence plot.
 
     Needle k gets a numbered crimson star on its sampled point
@@ -319,7 +319,12 @@ def draw_needle_leashes(ax, Y, needle_indices, declared_samples=None,
     visible where it coincides with the running-best envelope (the needle is
     usually its activation's best point). A needle declared in a later activation
     than the one that sampled it (a retro declaration on resume, or a rebuilt
-    stack) gets a dashed leash and a hollow diamond."""
+    stack) gets a dashed leash and a hollow diamond.
+
+    "Later activation" is read from ``sample_activations`` (per-sample activation
+    ids) when given, else from ``activation_starts`` boundaries. Pass the ids for
+    lanes runs: their activations interleave in sample order, so boundaries cut
+    every few lines and would mark nearly every needle as retro."""
     if needle_indices is None or len(needle_indices) == 0:
         return
     from matplotlib.transforms import offset_copy
@@ -348,8 +353,11 @@ def draw_needle_leashes(ax, Y, needle_indices, declared_samples=None,
         if k >= n_decl:
             continue
         ds = int(declared_samples[k])
-        retro = (np.searchsorted(starts, ds, side="right")
-                 != np.searchsorted(starts, ni, side="right"))
+        if sample_activations is not None and 0 <= ds < len(sample_activations):
+            retro = sample_activations[ds] != sample_activations[ni]
+        else:
+            retro = (np.searchsorted(starts, ds, side="right")
+                     != np.searchsorted(starts, ni, side="right"))
         x_end = ds + 0.5
         ax.plot([ni, x_end], [y, y], transform=lifted, color="crimson", lw=1.1,
                 ls="--" if retro else "-", alpha=0.8, zorder=6)

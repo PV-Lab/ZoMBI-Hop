@@ -77,7 +77,7 @@ date/time + process id for uniqueness) containing:
         ├─ points.csv                 (sample_idx, FA, MA, Br, Y, penalized,
         │                              activation, zoom)
         ├─ needles.csv                (needle_idx, FA, MA, Br, value,
-        │                              median_value, zoom, iteration, reason,
+        │                              median_value, zoom, iteration, n_points, reason,
         │                              dist_to_centre)
         ├─ metrics_over_time.csv      (iteration, activation, n_needles,
         │                              dist_to_needles, dup_fraction,
@@ -2271,7 +2271,8 @@ def plot_convergence(path: str, dh, maximize: bool,
     draw_needle_leashes(ax, Y_all, needle_indices,
                         (np.asarray(declared_samples).ravel()
                          if declared_samples is not None else None),
-                        act_starts)
+                        act_starts,
+                        sample_activations=(acts if act_starts is not None else None))
 
     ax.set_xlabel("Sample index")
     ax.set_ylabel("Objective Y")
@@ -2407,6 +2408,7 @@ def write_needles_csv(path: str, dh, *, dim: int = 3) -> None:
             "activation": r.get("activation"),
             "zoom": r.get("zoom"),
             "iteration": r.get("iteration"),
+            "n_points": r.get("n_points"),
             "reason": r.get("reason"),
             "dist_to_centre": float(np.linalg.norm(pt - centroid)),
         }
@@ -2414,7 +2416,8 @@ def write_needles_csv(path: str, dh, *, dim: int = 3) -> None:
             row[col] = pt[j]
         rows.append(row)
     cols = ["needle_idx"] + comp_cols + [
-        "value", "median_value", "activation", "zoom", "iteration", "reason", "dist_to_centre",
+        "value", "median_value", "activation", "zoom", "iteration", "n_points", "reason",
+        "dist_to_centre",
     ]
     pd.DataFrame(rows, columns=cols).to_csv(path, index=False)
 

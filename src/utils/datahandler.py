@@ -1096,8 +1096,11 @@ class DataHandler:
             'value': needle_value,
             'median_value': needle_median_value,
             'zoom': zoom,
-            'iteration': iteration,
+            'iteration': iteration,   # run-global line (ZoMBI-Hop), but lines within its activation for lanes
             'reason': reason,
+            # Points measured when the needle was declared: the run-global clock
+            # (declaration sample = n_points - 1) that `iteration` cannot give.
+            'n_points': int(self.X_all_actual.shape[0]) if self.X_all_actual is not None else None,
         })
 
         self._update_penalty_mask()
@@ -1149,6 +1152,7 @@ class DataHandler:
                 'zoom': r.get('zoom'),
                 'iteration': r.get('iteration'),
                 'reason': r.get('reason'),
+                'n_points': r.get('n_points'),
             })
         self.needles_results = rebuilt
 

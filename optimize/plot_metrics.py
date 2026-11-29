@@ -31,14 +31,32 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from eval_metrics import MATCH_RADIUS
 
 
-def needle_discoveries(run_dir: str) -> tuple[np.ndarray, np.ndarray]:
-    """``(iterations, values)`` of each needle, in discovery order.
+def _is_lanes_run(run_dir: str) -> bool:
+    """Lanes runs (``lanes_eval.py``) leave ``lanes.json`` beside their CSVs."""
+    return os.path.isfile(os.path.join(run_dir, "lanes.json"))
 
-    ``needles.csv`` records the iteration each needle was *declared* on, which is
-    the only exact source: ``metrics_over_time.csv``'s ``recent_needle_value`` is
+
+# needles.csv's ``iteration`` column is the run-global line the needle was
+# declared on for ZoMBI-Hop (``global_iteration``), but for lanes it is the
+# declaring lane's line count WITHIN ITS ACTIVATION (``Lane.lines_act``, ~15-35).
+# Read as a global line it piled every lanes declaration into the first few
+# dozen lines, so lanes runs take the routes below instead.
+
+
+def needle_discoveries(run_dir: str) -> tuple[np.ndarray, np.ndarray]:
+    """``(iterations, values)`` of each needle, in discovery order, on
+    ``metrics_over_time.csv``'s run-global line axis.
+
+    ZoMBI-Hop: ``needles.csv``'s ``iteration``, the exact declaring line — the
+    only exact source: ``metrics_over_time.csv``'s ``recent_needle_value`` is
     sampled one iteration late (the payload is captured after the objective call
     that declared the needle), and reading discovery times off where that column
     changes also misses needles whose value repeats.
+
+    Lanes (see note above): the first ``metrics_over_time`` row whose
+    ``n_needles`` counts needle k (so one line late), with ``needles.csv``'s
+    exact values; a needle past the last row sits on the last row. Empty when
+    ``n_needles`` is missing — callers then fall back to the metric columns.
     """
     path = os.path.join(run_dir, "needles.csv")
     if not os.path.isfile(path):
@@ -46,30 +64,82 @@ def needle_discoveries(run_dir: str) -> tuple[np.ndarray, np.ndarray]:
     df = pd.read_csv(path)
     if df.empty or "iteration" not in df.columns or "value" not in df.columns:
         return np.empty(0), np.empty(0)
-    df = df.dropna(subset=["iteration", "value"]).sort_values("iteration")
-    return df["iteration"].to_numpy(dtype=float), df["value"].to_numpy(dtype=float)
+    if not _is_lanes_run(run_dir):
+        df = df.dropna(subset=["iteration", "value"]).sort_values("iteration")
+        return df["iteration"].to_numpy(dtype=float), df["value"].to_numpy(dtype=float)
+    try:
+        mot = pd.read_csv(os.path.join(run_dir, "metrics_over_time.csv"),
+                          usecols=["iteration", "n_needles"])
+    except (OSError, ValueError):
+        return np.empty(0), np.empty(0)
+    if mot.empty:
+        return np.empty(0), np.empty(0)
+    counts = mot["n_needles"].to_numpy(dtype=float)
+    lines = mot["iteration"].to_numpy(dtype=float)
+    its, vals = [], []
+    for k, v in enumerate(df["value"].to_numpy(dtype=float)):
+        if np.isnan(v):
+            continue
+        hit = np.flatnonzero(counts >= k + 1)
+        its.append(lines[hit[0]] if hit.size else lines[-1])
+        vals.append(v)
+    return np.asarray(its, dtype=float), np.asarray(vals, dtype=float)
 
 
 def needle_declaration_samples(run_dir: str) -> np.ndarray:
     """Sample index at which each needle was declared, in discovery order.
 
-    A declaration always ends its activation, so it falls on the last sample of
-    the activation measured on the declaring line: ``needles.csv`` gives that
-    line, ``metrics_over_time.csv`` the line's activation, and ``points.csv`` the
-    activation's last sample. Empty if any of the three is missing.
+    Exact whenever ``needles.csv`` has ``n_points`` (points measured at the
+    declaration, recorded by ``DataHandler.add_needle`` since 2026-11-29):
+    ``n_points - 1``. Older runs:
+
+    ZoMBI-Hop: a declaration always ends its activation, so it falls on the last
+    sample of the activation measured on the declaring line: ``needles.csv``
+    gives that line, ``metrics_over_time.csv`` the line's activation, and
+    ``points.csv`` the activation's last sample.
+
+    Lanes (``iteration`` is not a global line, see note above; activations also
+    interleave in sample order): the needle point belongs to its declaring
+    activation, so each needle is matched to its nearest sample in
+    ``points.csv`` and declared at that activation's last sample. Agrees with the
+    ``n_needles`` timeline within a line or two.
+
+    Empty if a needed file is missing.
     """
     try:
         nd = pd.read_csv(os.path.join(run_dir, "needles.csv"))
-        mot = pd.read_csv(os.path.join(run_dir, "metrics_over_time.csv"),
-                          usecols=["iteration", "activation"])
-        pts = pd.read_csv(os.path.join(run_dir, "points.csv"),
-                          usecols=["sample_idx", "activation"])
+        pts = pd.read_csv(os.path.join(run_dir, "points.csv"))
     except (OSError, ValueError):
         return np.empty(0)
-    if nd.empty or "iteration" not in nd.columns:
+    if nd.empty:
+        return np.empty(0)
+    if "n_points" in nd.columns and nd["n_points"].notna().all():
+        return nd["n_points"].to_numpy(dtype=float) - 1.0
+    if "activation" not in pts.columns or "sample_idx" not in pts.columns:
+        return np.empty(0)
+    last_sample = pts.groupby("activation")["sample_idx"].max().to_dict()
+
+    if _is_lanes_run(run_dir):
+        meta = {"sample_idx", "Y", "penalized", "activation", "zoom", "iteration"}
+        coords = [c for c in nd.columns if c in pts.columns and c not in meta]
+        if not coords:
+            return np.empty(0)
+        P = pts[coords].to_numpy(dtype=float)
+        acts = pts["activation"].to_numpy()
+        out = []
+        for x in nd[coords].to_numpy(dtype=float):
+            i = int(np.argmin(np.linalg.norm(P - x, axis=1)))
+            out.append(float(last_sample[acts[i]]))
+        return np.asarray(out)
+
+    if "iteration" not in nd.columns:
+        return np.empty(0)
+    try:
+        mot = pd.read_csv(os.path.join(run_dir, "metrics_over_time.csv"),
+                          usecols=["iteration", "activation"])
+    except (OSError, ValueError):
         return np.empty(0)
     act_of_line = dict(zip(mot["iteration"].astype(int), mot["activation"]))
-    last_sample = pts.groupby("activation")["sample_idx"].max().to_dict()
     out = []
     for it in nd["iteration"].dropna().astype(int):
         act = act_of_line.get(it)
@@ -253,8 +323,8 @@ def plot_metrics(csv_path: str, log_x: bool = False, log_y: bool = False,
     # Iterations on which a needle was actually declared. Marking every row (the
     # old ``marker="o"`` on the whole series) put a dot on all ~600 iterations, so
     # needles read as evenly spaced no matter when they were really found. Prefer
-    # needles.csv's recorded discovery iteration; fall back to the iteration
-    # n_needles increments on, and only then to a change in the value itself.
+    # needle_discoveries (exact for ZoMBI-Hop; n_needles timeline for lanes);
+    # fall back to the rows n_needles grows on, and only then to a value change.
     disc_iters, disc_vals = needle_discoveries(str(Path(csv_path).resolve().parent))
     if disc_iters.size == 0:
         if "n_needles" in df.columns:

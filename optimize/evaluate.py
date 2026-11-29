@@ -75,7 +75,7 @@ Default parent: ``optimize/runs/rerun_DD_MM_HH_MM/`` (override with ``--out`` or
             metrics.json
             points.csv         (sample_idx, <coords>, Y, penalized, activation, zoom)
             needles.csv        (needle_idx, <coords>, value, median_value,
-                                zoom, iteration, reason, dist_to_centre)
+                                zoom, iteration, n_points, reason, dist_to_centre)
             metrics_over_time.csv
             convergence.png
             dist_from_centre.png
@@ -928,7 +928,9 @@ def needles_config(dim: int, index: int, seed: int, overrides: dict) -> dict:
     ``unit_range=true`` stretches the output from plain 0.75 .. peak 1.0 onto 0 .. 1
     (Ensemble ``output_rescale``); the centers and basins are unchanged.
     """
-    from benchmarks.sweeps import needles as nd
+    # The SIMPLEX needles module (NeedleFactory); benchmarks/sweeps/needles.py is
+    # the unit-cube sweep version and has no NeedleFactory.
+    from benchmarks.sweeps import needles_simplex as nd
 
     unknown = sorted(set(overrides) - NEEDLES_OVERRIDE_KEYS)
     if unknown or not {"n_optima", "basin_width"} <= set(overrides):
@@ -985,12 +987,13 @@ def write_needles_csv(path: str, dh, cols: list[str], dim: int) -> None:
             "median_value": (None if mv_ is None or (isinstance(mv_, float) and math.isnan(mv_)) else mv_),
             "zoom": r.get("zoom"),
             "iteration": r.get("iteration"),
+            "n_points": r.get("n_points"),
             "reason": r.get("reason"),
             "dist_to_centre": float(np.linalg.norm(pt - centroid)),
         })
         rows.append(row)
     columns = ["needle_idx"] + cols + ["value", "median_value",
-                                       "zoom", "iteration", "reason",
+                                       "zoom", "iteration", "n_points", "reason",
                                        "dist_to_centre"]
     pd.DataFrame(rows, columns=columns).to_csv(path, index=False)
 
@@ -1142,8 +1145,8 @@ def save_convergence_metrics_plot(
     ]
     metrics = [m for m in metrics if m[0] in df.columns]
 
-    # Needles at the iteration they were actually declared on (needles.csv), not one
-    # marker per row — see plot_metrics.needle_discoveries.
+    # Needles at the iteration they were actually declared on, not one marker
+    # per row — see plot_metrics.needle_discoveries.
     import numpy as np
     import plot_metrics
     disc_it, disc_v = plot_metrics.needle_discoveries(os.path.dirname(os.path.abspath(csv_path)))

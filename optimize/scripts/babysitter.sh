@@ -59,7 +59,7 @@ cd "$REPO" || { echo "cannot cd $REPO" >&2; exit 1; }
 # 2026-08-11 dist_to_needles change and would mix metric scales in one GP. Leaving
 # them listed-but-paused means `fleet.sh resume 3d` is all that is needed once their
 # history is sorted, rather than another edit here.
-declare -A TARGET=( [10d]=3 [4d]=2 [3d]=2 )   # 10d=3 since 2026-11-27 (3 more GPUs go to the lanes showdown); 6 on 11-25, 8 before
+declare -A TARGET=( [10d]=6 [4d]=2 [3d]=2 )   # 10d=6 again since 2026-11-29 (lanes showdown done); 3 on 11-27, 6 on 11-25, 8 before
 COOLDOWN=600             # min seconds between environmental resubmits of a type
 CIRCUIT_BREAK_FAILS=3    # N consecutive FAILED for a type -> halt, stop escalating
 

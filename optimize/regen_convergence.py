@@ -74,7 +74,9 @@ def regen_run(run_dir: Path) -> bool:
     xcols = [c for c in df.columns if c.startswith("x") and c[1:].isdigit()]
 
     Y = torch.tensor(df["Y"].to_numpy(dtype=float)).reshape(-1, 1)
-    penalty = (torch.tensor(df["penalized"].to_numpy().astype(bool))
+    # points.csv's ``penalized`` is 1 = penalized; plot_convergence wants
+    # DataHandler's mask convention, True = NOT penalized.
+    penalty = (torch.tensor(~df["penalized"].to_numpy().astype(bool))
                if "penalized" in df.columns else None)
     activations = (df["activation"].to_numpy() if "activation" in df.columns else None)
     needle_idx = _needle_indices(df, run_dir / "needles.csv", xcols)
