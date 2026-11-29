@@ -65,7 +65,12 @@ Five data sources are supported, selectable in the app:
     curve are read from evaluate.py's ``points.csv`` / ``needles.csv`` /
     ``metrics_over_time.csv`` instead (see ``load_showdown_run``), and the
     penalty zones from its ``zones.pt`` (written by evaluate.py since 2026-10-31;
-    older showdowns have no zone shading).
+    older showdowns have no zone shading). Any sweep dir with a
+    ``showdown_manifest.json`` is listed, whatever its name (``hparam_showdown``).
+    A **lanes** run (``--optimizer lanes``: it has a ``lanes.json``) gets the MOBO
+    run's full view at every dimension, and its convergence panel is the lanes plot
+    (``lanes_sim_convergence``: one block per dive, F#/B# per lane, needle leashes,
+    top-m bars), zoomable like the rest.
   * **MOBO run** (e.g. ``campaign_10d_20k_20261124/mobo_ensemble_10d_job30368131``,
     then ``trial 3 · run 1``) — one landscape run of a ``run_mobo.py`` ensemble
     trial. run_mobo writes the same evaluate.py CSVs a showdown run has, so it is
@@ -409,6 +414,10 @@ class Dataset:
     zones: list | None = None
     zooms: list | None = None
     max_gp_points: int = 3000
+    # A simulated lanes run's dive layout (``lanes_sim_convergence.LanesView``): the
+    # convergence panel then draws the lanes plot (dives per lane, needle leashes,
+    # top-m bars) instead of the sample-ordered one. None for every other source.
+    lanes: object | None = None
 
     def __iter__(self):
         """Unpack as the legacy ``(X, Y, labels, title)`` tuple.
@@ -823,6 +832,7 @@ def run_zone_history(run_dir: Path, snapshot: str,
     out: list = []
     zooms: list = []
     prev = None
+    cache: dict = {}
     for snap in sorted(p for p in snaps_dir.iterdir() if p.is_dir()):
         try:
             n_points = int(json.loads((snap / "summary.json").read_text())["n_points"])
@@ -836,7 +846,7 @@ def run_zone_history(run_dir: Path, snapshot: str,
         centers, M_list, radii = _zone_regions(d)
         B = d.get("needle_B")
         B = None if B is None else B.detach().cpu().numpy().astype(float)
-        member, centers_idx = _zone_membership(X, centers, M_list, radii, B)
+        member, centers_idx = _zone_membership(X, centers, M_list, radii, B, cache)
         sig = (member.tobytes(), member.shape, centers_idx.tobytes())
         if sig != prev:
             out.append((n_points, member, centers_idx))
@@ -847,23 +857,37 @@ def run_zone_history(run_dir: Path, snapshot: str,
 
 
 def _zone_membership(X: np.ndarray, centers: np.ndarray, M_list: list,
-                     radii: np.ndarray, B: np.ndarray | None) -> tuple[np.ndarray, np.ndarray]:
+                     radii: np.ndarray, B: np.ndarray | None,
+                     cache: dict | None = None) -> tuple[np.ndarray, np.ndarray]:
     """``(member (Z, N) bool, centre sample index (Z,))`` of the zones over ``X``.
 
     The optimizer's own test (``DataHandler._inside_region``): ``u^T M u <= 1``
     with ``u = B^T (x - c)``, or the sphere radius when a zone has no ellipsoid.
+
+    ``cache`` (a dict the caller keeps across calls on the same ``X``) memoises each
+    zone by its exact parameters: a run's zone history repeats almost every zone
+    from one state to the next, and recomputing them all per state was minutes on a
+    20k-point 10-D run.
     """
     member = np.zeros((len(centers), len(X)), dtype=bool)
+    cidx = np.zeros(len(centers), dtype=int)
+    b_key = None if B is None else B.tobytes()
     for z, (c, M) in enumerate(zip(centers, M_list)):
-        diff = X - c
-        if M is not None and B is not None:
-            u = diff @ B
-            member[z] = np.einsum("ni,ij,nj->n", u, M, u) <= 1.0
-        else:
-            member[z] = np.linalg.norm(diff, axis=1) <= radii[z]
-    centers_idx = (np.abs(X[None, :, :] - centers[:, None, :]).max(axis=2).argmin(axis=1)
-                   if len(centers) else np.zeros(0, dtype=int))
-    return member, centers_idx
+        ell = M is not None and B is not None
+        key = (c.tobytes(), M.tobytes() if ell else float(radii[z]), b_key if ell else None)
+        hit = cache.get(key) if cache is not None else None
+        if hit is None:
+            diff = X - c
+            if ell:
+                u = diff @ B
+                inside = ((u @ M) * u).sum(axis=1) <= 1.0
+            else:
+                inside = np.linalg.norm(diff, axis=1) <= radii[z]
+            hit = (inside, int(np.abs(diff).max(axis=1).argmin()))
+            if cache is not None:
+                cache[key] = hit
+        member[z], cidx[z] = hit
+    return member, cidx
 
 
 # Uniform simplex sample behind the % space penalised panel: the same size and
@@ -1078,6 +1102,40 @@ def _showdown_layout(n_points: int, n_iters: int) -> tuple[int, int] | None:
     return n_init, k
 
 
+_LINE_STARTS_CACHE: dict[tuple, np.ndarray | None] = {}
+
+
+def _showdown_line_starts(run_dir: Path, n_points: int, n_iters: int) -> np.ndarray | None:
+    """First sample of every measured line, exactly, from ``zones.pt``; None if unknown.
+
+    evaluate.py (and lanes_eval.py) save one zone state per measured line, taken
+    before the line is ingested, plus the state the run ended in, so state ``i``'s
+    ``n_points`` is line ``i``'s first sample. Lines are not all
+    ``NOMINAL_LINE_POINTS`` long (a simulated lanes run has a 23-point line and a
+    240-point init design), which ``_showdown_layout`` assumes. Used only when the
+    file has exactly one state per ``metrics_over_time.csv`` row plus the final one,
+    with strictly increasing counts inside ``(0, n_points)``.
+    """
+    path = Path(run_dir) / "zones.pt"
+    if not path.exists() or n_iters <= 0:
+        return None
+    key = (str(path.resolve()), path.stat().st_mtime, n_points, n_iters)
+    if key in _LINE_STARTS_CACHE:
+        return _LINE_STARTS_CACHE[key]
+    starts = None
+    try:
+        import torch
+        states = torch.load(str(path), map_location="cpu", weights_only=True)
+        nb = np.asarray([int(s["n_points"]) for s in states], dtype=int)
+        if (len(nb) == n_iters + 1 and nb[-1] == n_points and nb[0] > 0
+                and np.all(np.diff(nb[:n_iters]) > 0) and nb[n_iters - 1] < n_points):
+            starts = nb[:n_iters]
+    except Exception:
+        starts = None
+    _LINE_STARTS_CACHE[key] = starts
+    return starts
+
+
 def _showdown_csvs(run_dir: Path):
     """``(points, metrics or None, needles or None)`` DataFrames of a showdown run."""
     import pandas as pd
@@ -1129,15 +1187,31 @@ def load_showdown_run(run_dir: Path, title: str | None = None,
     if not maximize:
         Y = -Y
 
-    layout = _showdown_layout(n, 0 if mot is None else len(mot))
-    if layout is None:
+    n_iters = 0 if mot is None else len(mot)
+    starts = _showdown_line_starts(run_dir, n, n_iters)
+    layout = _showdown_layout(n, n_iters)
+    if starts is not None:
+        # Exact lines (zones.pt): the init design chunked at the nominal size, then
+        # one line per recorded start. A needle declared on line `it` counts from the
+        # end of that line, i.e. the next line's start.
+        k = NOMINAL_LINE_POINTS
+        n_init = int(starts[0])
+        idx = np.arange(n)
+        n_init_lines = -(-n_init // k)
+        lines = np.where(idx < n_init, idx // k,
+                         n_init_lines + np.searchsorted(starts, idx, side="right") - 1)
+        line_end = np.append(starts[1:], n)
+        layout = (n_init, k)
+    elif layout is None:
         lines = line_index(None, n)
         n_init, k = 0, NOMINAL_LINE_POINTS
+        line_end = None
     else:
         n_init, k = layout
         idx = np.arange(n)
         n_init_lines = -(-n_init // k)          # ceil: a short init tail is its own line
         lines = np.where(idx < n_init, idx // k, n_init_lines + (idx - n_init) // k)
+        line_end = n_init + k * np.arange(1, n_iters + 1)
 
     needles = None
     if ndl is not None and all(c in ndl.columns for c in cols):
@@ -1148,8 +1222,12 @@ def load_showdown_run(run_dir: Path, title: str | None = None,
             if dist[i] > 1e-9:
                 continue                    # not a stored sample: no line beats a wrong one
             it = rec.get("iteration")
-            when = (n if it is None or not np.isfinite(it) or layout is None
-                    else n_init + int(it) * k)
+            if it is None or not np.isfinite(it) or line_end is None:
+                when = n
+            elif int(it) < 1:
+                when = n_init
+            else:
+                when = int(line_end[min(int(it), len(line_end)) - 1])
             # needles.csv holds each needle's FINAL point, and a later correction
             # pass can move it onto a sample measured after the declaration; it is
             # then shown from that sample on rather than before it existed.
@@ -1158,8 +1236,26 @@ def load_showdown_run(run_dir: Path, title: str | None = None,
 
     simplex = bool(n) and bool(np.allclose(X.sum(axis=1), 1.0, atol=1e-6))
     trial_run = f"{run_dir.parent.name}/{run_dir.name}"
+
+    # A simulated lanes run (lanes.json): the convergence panel draws the lanes
+    # plot, which needs the exact line boundaries (each line is one lane's packet).
+    lanes_view = None
+    if starts is not None and "activation" in pts.columns and "zoom" in pts.columns:
+        from visualization.lanes_sim_convergence import build_lanes_view, is_lanes_sim_run
+        if is_lanes_sim_run(run_dir):
+            try:
+                lanes_view = build_lanes_view(
+                    run_dir, Y, pts["activation"].to_numpy(dtype=int),
+                    pts["zoom"].to_numpy(dtype=int),
+                    pts["penalized"].to_numpy(dtype=bool) if "penalized" in pts.columns else None,
+                    starts, needles, d=X.shape[1])
+            except Exception as exc:     # fall back to the sample-ordered plot
+                print(f"[plot_run] lanes convergence unavailable for {run_dir}: {exc!r}")
+                lanes_view = None
+
     zones = zooms = None
-    if full_view or X.shape[1] < CONVERGENCE_ONLY_MIN_D:
+    # Lanes runs get the full view a MOBO run gets (CoNet + zone replay at any d).
+    if full_view or lanes_view is not None or X.shape[1] < CONVERGENCE_ONLY_MIN_D:
         zones, zooms = showdown_zone_history(
             run_dir, X,
             pts["activation"].to_numpy(dtype=int) if "activation" in pts.columns else None,
@@ -1176,6 +1272,7 @@ def load_showdown_run(run_dir: Path, title: str | None = None,
         goal="maximize" if maximize else "minimize",
         zones=zones,
         zooms=zooms,
+        lanes=lanes_view,
     )
 
 
@@ -1212,6 +1309,7 @@ def showdown_zone_history(run_dir: Path, X: np.ndarray, act: np.ndarray | None =
     out: list = []
     zooms: list = []
     prev = None
+    cache: dict = {}
     for st in torch.load(str(path), map_location="cpu", weights_only=True):
         n_before = int(st["n_points"])
         box = _box_membership(X, st.get("bounds"))
@@ -1221,7 +1319,7 @@ def showdown_zone_history(run_dir: Path, X: np.ndarray, act: np.ndarray | None =
         centers = np_(st["centers"]).reshape(-1, X.shape[1])
         member, centers_idx = _zone_membership(
             X, centers, [np_(m) for m in st["M"]], np_(st["radii"]).reshape(-1),
-            np_(st["B"]))
+            np_(st["B"]), cache)
         sig = (member.tobytes(), member.shape, centers_idx.tobytes())
         if sig != prev:
             out.append((int(st["n_points"]), member, centers_idx))
@@ -1241,11 +1339,16 @@ def showdown_penalty_coverage(run_dir: Path) -> tuple | None:
     pts, mot, _ = _showdown_csvs(run_dir)
     if mot is None or "pct_space_penalized" not in mot.columns:
         return None
-    layout = _showdown_layout(len(pts), len(mot))
-    if layout is None:
-        return None
-    n_init, k = layout
-    n_pts = n_init + (mot["iteration"].to_numpy(dtype=int) - 1) * k
+    it = mot["iteration"].to_numpy(dtype=int)
+    starts = _showdown_line_starts(run_dir, len(pts), len(mot))
+    if starts is not None and it.min() >= 1 and it.max() <= len(starts):
+        n_pts = starts[it - 1]          # exact: row i was taken before line i
+    else:
+        layout = _showdown_layout(len(pts), len(mot))
+        if layout is None:
+            return None
+        n_init, k = layout
+        n_pts = n_init + (it - 1) * k
     total = mot["pct_space_penalized"].fillna(0.0).to_numpy(dtype=float)
     needle = (mot["pct_space_penalized_needles"].fillna(0.0).to_numpy(dtype=float)
               if "pct_space_penalized_needles" in mot.columns else np.zeros_like(total))
@@ -1253,10 +1356,16 @@ def showdown_penalty_coverage(run_dir: Path) -> tuple | None:
 
 
 def _list_showdowns() -> list[str]:
-    """Names of ``optimize/runs/showdown_*`` sweeps with a ``runs/`` dir, newest first."""
+    """Showdown sweeps under ``optimize/runs`` with a ``runs/`` dir, newest first.
+
+    ``showdown_*`` by name, or any other directory with a ``showdown_manifest.json``."""
     if not SHOWDOWN_ROOT.is_dir():
         return []
-    dirs = [p for p in SHOWDOWN_ROOT.glob("showdown_*") if (p / "runs").is_dir()]
+    # showdown_* by name, plus any sweep showdown.py wrote under another name
+    # (e.g. hparam_showdown): it leaves a showdown_manifest.json next to runs/.
+    dirs = [p for p in SHOWDOWN_ROOT.iterdir()
+            if p.is_dir() and (p / "runs").is_dir()
+            and (p.name.startswith("showdown_") or (p / "showdown_manifest.json").is_file())]
     dirs.sort(key=lambda p: p.stat().st_mtime, reverse=True)
     return [p.name for p in dirs]
 
@@ -2784,9 +2893,51 @@ PNG_STEP = Codec("png", lambda b: b, lambda b: b, ram=0)
 FIGURE_STEP = Codec("json", _figure_to_bytes, _figure_from_bytes, ram=200)
 
 
+_FINGERPRINTS: dict[tuple, str] = {}
+
+
+def _file_fingerprint(path: Path) -> str:
+    """Content hash of ``path``, memoised on its size + mtime."""
+    st = path.stat()
+    k = (str(path), st.st_size, st.st_mtime_ns)
+    fp = _FINGERPRINTS.get(k)
+    if fp is None:
+        fp = _FINGERPRINTS[k] = hashlib.sha1(path.read_bytes()).hexdigest()[:16]
+    return fp
+
+
+def _portable_sig(obj):
+    """``obj`` with every showdown / MOBO source key made machine-independent.
+
+    Such a key is ``(kind, absolute artifact dir, points.csv mtime)``: fine for the
+    in-memory data cache, but neither part survives a copy, so a cache rendered on
+    the cluster (``--prerender``) and copied here would never be found. The step
+    cache names them instead by the dir relative to ``SHOWDOWN_ROOT`` and a hash
+    of ``points.csv``'s contents, which an ``scp`` keeps.
+    """
+    if isinstance(obj, tuple):
+        if len(obj) == 3 and obj[0] in ("showdown", "mobo") and isinstance(obj[1], str):
+            p = Path(obj[1])
+            try:
+                rel = p.relative_to(SHOWDOWN_ROOT.resolve()).as_posix()
+            except ValueError:
+                rel = p.as_posix()
+            try:
+                fp = _file_fingerprint(p / "points.csv")
+            except OSError:
+                fp = obj[2]
+            return (obj[0], rel, fp)
+        return tuple(_portable_sig(o) for o in obj)
+    return obj
+
+
 def _sig_hash(sig: tuple) -> str:
-    """Short stable name for a signature; also the URL path of its PNG steps."""
-    return hashlib.sha1(repr((STEP_FORMAT, sig)).encode()).hexdigest()[:16]
+    """Short stable name for a signature; also the URL path of its PNG steps.
+
+    Showdown / MOBO signatures hash the same on every machine (``_portable_sig``),
+    so a step cache prerendered elsewhere can be copied into ``CACHE_DIR``.
+    """
+    return hashlib.sha1(repr((STEP_FORMAT, _portable_sig(sig))).encode()).hexdigest()[:16]
 
 
 # Signature -> its directory, for the signatures this session has touched. Also
@@ -3058,6 +3209,13 @@ def convergence_step_renderer(ds: Dataset, *, show_line_marks: bool,
     """``render(n)`` -> the convergence figure for the first ``n`` lines of ``ds``."""
     def render(n: int):
         rows = None if n == FULL_STEP else ds.prefix_rows(n)
+        if ds.lanes is not None:
+            # Simulated lanes run: the lanes plot (lanes_sim_convergence). A slider
+            # prefix is always the first len(rows) samples (lines are contiguous).
+            from visualization.lanes_sim_convergence import build_lanes_convergence_figure
+            return build_lanes_convergence_figure(
+                ds.lanes, n_shown=None if rows is None else len(rows),
+                height=height, value_name=ds.value_name)
         return build_convergence_figure(ds, rows=rows,
                                         show_line_marks=show_line_marks,
                                         height=height)
@@ -4134,7 +4292,9 @@ def render_state(source_type, run_name, db_name, db_value, background, show_poin
         conet_src = no_update
         prefetch = no_update
         # MOBO runs always get the full view (CoNet at d>=5); see load_mobo_run.
-        conv_only = key[0] == "showdown" and full.d >= CONVERGENCE_ONLY_MIN_D
+        # So do simulated lanes showdown runs (load_showdown_run gives them the zones).
+        conv_only = (key[0] == "showdown" and full.d >= CONVERGENCE_ONLY_MIN_D
+                     and full.lanes is None)
         conet = full.d >= CONET_MIN_D and not conv_only
         if conv_only:
             simplex_style, conet_style = hide, hide
@@ -4182,7 +4342,7 @@ def render_state(source_type, run_name, db_name, db_value, background, show_poin
             # The trailing int is this panel's own format version (bumped when
             # the legend was dropped): it re-renders only the cheap convergence
             # steps, where bumping STEP_FORMAT would also discard every CoNet PNG.
-            conv_sig = ("convergence", key, bool(timeline_on), 2, conv_only)
+            conv_sig = ("convergence", key, bool(timeline_on), 3, conv_only)
             conv_render = convergence_step_renderer(
                 full, show_line_marks=bool(timeline_on),
                 height=None if conv_only else 300)
@@ -4215,6 +4375,11 @@ def render_state(source_type, run_name, db_name, db_value, background, show_poin
             act_note = f"activations: {int(full.activations.max()) + 1} (running best resets)"
         # Same story for needles: they are optimizer state, recorded in a run's
         # snapshots and nowhere in a result log.
+        if full.lanes is not None:
+            ls = full.lanes.lanes_summary
+            act_note += ("\nlanes run: convergence drawn per dive (F#/B# = front/back lane)"
+                         + (f"; lines {ls['lines_per_lane']}" if ls.get("lines_per_lane") else "")
+                         + (f"; stopped: {ls['outcome']}" if ls.get("outcome") else ""))
         if full.needles is None:
             act_note += "\nneedles: none recorded"
         else:
@@ -4485,6 +4650,87 @@ def _export_tetra_png(X, Y, labels, title, value_name, grid_pts, grid_vals,
     return fig
 
 
+# ── prerender ───────────────────────────────────────────────────────────────────
+
+def _prerender_targets(names: list[str]) -> list[tuple[str, str]]:
+    """``(source type, artifact dir rel. to SHOWDOWN_ROOT)`` for every run of each
+    named showdown sweep or MOBO run."""
+    showdowns, mobos = set(_list_showdowns()), set(_list_mobo_runs())
+    out = []
+    for name in names:
+        if name in showdowns:
+            out += [("showdown", rel) for _, rel in _list_showdown_runs(name)]
+        elif name in mobos:
+            out += [("mobo", rel) for _, rel in _list_mobo_trial_runs(name)]
+        else:
+            raise SystemExit(f"--prerender: {name!r} is neither a showdown sweep nor a "
+                             f"MOBO run under {SHOWDOWN_ROOT}")
+    return out
+
+
+def _prerender_one(job: tuple) -> tuple[str, float, str]:
+    """Render one run's full (timeline-off) view into the step cache, the way the
+    app does with the default knobs and the convergence panel on."""
+    global CACHE_DIR
+    kind, rel, cache_dir = job
+    CACHE_DIR = Path(cache_dir)
+    t0 = time.time()
+    out = render_state(kind, None, None, None, "rf", ["show"], TERNARY_GRID_N,
+                       RF_N_ESTIMATORS, 0.3, 1.0, 0.80, [], None, None,
+                       [], None, ["on"], None,
+                       rel if kind == "showdown" else None,
+                       rel if kind == "mobo" else None,
+                       no_update=None, precompute=False)
+    status = str(out[7])
+    return rel, time.time() - t0, status if status.startswith("Error") else "ok"
+
+
+def prerender(names: list[str], jobs: int = 1, shard: str | None = None) -> None:
+    """Fill the step cache with the full view of every run in ``names``.
+
+    Each run's CoNet (the slow part: minutes at 10-D / 20k points) and convergence
+    panel are written to ``CACHE_DIR`` under the same signatures the app looks up,
+    so opening a run afterwards only loads its CSVs. Runs already cached are a
+    quick no-op, so this can be re-run after adding runs. Time-slider steps are
+    not prerendered (one CoNet per line would be days of work and far past
+    ``CACHE_MAX_BYTES``); the app still precomputes those for the run on screen.
+
+    The cache is portable (``_portable_sig``): render it on the cluster with
+    ``--cache-dir`` and ``--shard K/N`` per array task, then copy the signature
+    directories into the local ``CACHE_DIR``.
+    """
+    targets = _prerender_targets(names)
+    if shard:                       # 'K/N': every N-th run from the K-th (0-based)
+        k, n = (int(v) for v in shard.split("/"))
+        targets = targets[k::n]
+    jobs_ = [(k, rel, str(CACHE_DIR)) for k, rel in targets]
+    print(f"[prerender] {len(jobs_)} runs -> {CACHE_DIR} ({jobs} worker(s))", flush=True)
+    t0 = time.time()
+    failed = 0
+
+    def report(i, res):
+        nonlocal failed
+        rel, dt, status = res
+        failed += status != "ok"
+        print(f"[prerender] {i}/{len(jobs_)}  {rel}  {dt:6.0f}s  {status}  "
+              f"(elapsed {(time.time() - t0) / 60:.0f} min)", flush=True)
+
+    if jobs <= 1:
+        for i, job in enumerate(jobs_, 1):
+            report(i, _prerender_one(job))
+    else:
+        from concurrent.futures import ProcessPoolExecutor, as_completed
+        with ProcessPoolExecutor(max_workers=jobs) as pool:
+            futs = [pool.submit(_prerender_one, job) for job in jobs_]
+            for i, f in enumerate(as_completed(futs), 1):
+                try:
+                    report(i, f.result())
+                except Exception as exc:
+                    report(i, ("?", 0.0, f"Error: {exc!r}"))
+    print(f"[prerender] done: {len(jobs_) - failed} ok, {failed} failed, "
+          f"{(time.time() - t0) / 60:.0f} min", flush=True)
+
+
 # ── main ────────────────────────────────────────────────────────────────────────
 
 def main() -> None:
@@ -4537,6 +4783,16 @@ def main() -> None:
                              "precomputing the whole range in the background.")
     parser.add_argument("--show", action="store_true",
                         help="(export only) Display the matplotlib figure as well.")
+    parser.add_argument("--prerender", nargs="+", metavar="NAME", default=None,
+                        help="Render the full view (CoNet + convergence) of every run "
+                             "of these showdown sweeps / MOBO runs into the cache, then "
+                             "exit, so the app opens them instantly later.")
+    parser.add_argument("--jobs", type=int, default=1,
+                        help="(prerender) Parallel worker processes (default: 1; a "
+                             "20k-point 10-D CoNet peaks at ~13 GB of RAM each).")
+    parser.add_argument("--shard", default=None, metavar="K/N",
+                        help="(prerender) Only every N-th run starting at the K-th "
+                             "(0-based), e.g. one shard per job-array task.")
     args = parser.parse_args()
 
     if args.export:
@@ -4545,6 +4801,9 @@ def main() -> None:
 
     if args.cache_dir:
         CACHE_DIR = Path(args.cache_dir)
+    if args.prerender:
+        prerender(args.prerender, jobs=max(1, args.jobs), shard=args.shard)
+        return
     PRECOMPUTE = not args.no_precompute
 
     app = build_app(grid_n=args.grid_n, n_estimators=args.n_estimators)
