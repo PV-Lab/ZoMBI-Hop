@@ -94,3 +94,6 @@ warm_start/warm_gp_landscape/peaks_cache/fullgp_6d_seed0_n2042_c200000_s0.06_p0.
 
 # Vendored HEBO (python -m benchmarks.methods install-hebo)
 benchmarks/methods/_vendor/
+
+# plot_run.py prerendered step cache (optimize/scripts/prerender_plot_run.sbatch)
+plot_run_cache/
