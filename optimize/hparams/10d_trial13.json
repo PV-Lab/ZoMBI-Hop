@@ -1,0 +1,35 @@
+{
+  "selected_for": "explicit",
+  "rank": null,
+  "source_run": "optimize/runs/hparam_showdown/input_configs",
+  "trial": 13,
+  "metrics": {
+    "dist_to_needles": 0.291575,
+    "dup_fraction": 0.371895,
+    "avg_time_per_iter_s": 1.8933,
+    "n_points_penalty": 19968.0,
+    "runtime_s": 3116.456,
+    "n_iters": 1646
+  },
+  "hparams": {
+    "nat_grad_step": 0.1,
+    "nat_grad_max_steps": 10,
+    "n_restarts": 100,
+    "raw": 400,
+    "ucb_beta": 0.07541617,
+    "max_zooms": 6,
+    "max_iterations": 12,
+    "top_m_points": 6,
+    "n_consecutive_converged": 2,
+    "output_noise_threshold_mult": 1.49085396,
+    "input_noise_threshold_mult": 0.5,
+    "max_penalty_radius": 1.5,
+    "ellipsoid_drop_fraction": 0.5,
+    "min_zoom_for_needle": 2,
+    "min_iters_per_zoom": 1,
+    "needle_min_repeats": 6,
+    "needle_repeat_radius_frac": 0.03,
+    "paring_spatial_halfnoise": 0.92620871,
+    "paring_y_noise_multiplier": 5.0
+  }
+}
